@@ -66,7 +66,7 @@ class HcModuleConfig(PretrainedConfig):
         self.num_experts_per_tok = num_experts_per_tok
         self.n_routed_experts = n_routed_exports
         self.n_shared_experts = n_shared_experts
-        self.scoing_func = scoring_func
+        self.scoring_func = scoring_func
         self.aux_loss_alpha = aux_loss_alpha
         self.seq_aux = seq_aux
         self.norm_topk_prob = norm_topk_prob
@@ -346,7 +346,61 @@ class HcMiniMindModel(nn.Module):
 
         return hidden_states, presents, aux_loss
 
+
+class HcMoEGate(nn.Module):
+    def __init__(self,config:HcModuleConfig):
+        super().__init__()
+        self.config = config
+        self.top_k = config.num_experts_per_tok
+        self.n_routed_experts = config.n_routed_experts
+
+        self.scoring_func = config.scoring_func
+        self.alpha = config.aux_loss_alpha
+        self.seq_aux = config.seq_aux
+
+        self.norm_topk_prob = config.norm_topk_prob
+        self.gating_dim = config.hidden_size
+        self.weight = nn.Parameter(torch.empty((self.n_routed_experts, self.gating_dim)))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+    def forward(self, hidden_states):
+        bsz, seq_len, h = hidden_states.shape
+        hidden_states = hidden_states.view(-1,h)
+        logits = F.linear(hidden_states, self.weight, None)
+        if self.scoring_func == 'softmax':
+            scores = logits.softmax(dim=-1)
+        else:
+            raise NotImplementedError(f'insupported scoring function for MoE gating: {self.scoring_func}')
         
+        topk_weight, topk_idx = torch.topk(scores, k=self.top_k, dim=-1, sorted=False)
+
+        if self.top_k > 1 and self.norm_topk_prob:
+            denominator = topk_weight.sum(dim=-1,keepdim=True) + 1e-20
+            topk_weight = topk_weight / denominator
+
+        if self.training and self.alpha > 0.0:
+            scores_for_aux = scores
+            aux_topk = self.top_k
+            topk_idx_for_aux_loss = topk_idx.view(bsz, -1)
+            if self.seq_aux:
+                scores_for_seq_aux = scores_for_aux.view(bsz, seq_len, -1)
+                ce = torch.zeros(bsz, self.n_routed_experts, device=hidden_states.device)
+                ce.scatter_add_(1, topk_idx_for_aux_loss, torch.ones(bsz, seq_len*aux_topk, device=hidden_states.device))\
+                    .div_(seq_len * aux_topk/self.n_routed_experts)
+                aux_loss = (ce * scores_for_seq_aux.mean(dim=-1)).sum(dim=1).mean() * self.alpha
+            else:
+                mask_ce = F.one_hot(topk_idx_for_aux_loss.view(-1), num_classes=self.n_routed_experts)
+                ce = mask_ce.float().mean(0)
+                Pi = scores_for_aux.mean(0)
+                fi = ce * self.n_routed_experts
+                aux_loss = (Pi*fi).sum() * self.alpha
+        else:
+            aux_loss = scores.new_zeros(1).squeeze()
+
+        return topk_idx, topk_weight, aux_loss
 
 
 class HcMoeFeedForward(nn.Module):
@@ -416,8 +470,20 @@ def repeat_kv(x:torch.Tensor, n_rep:int) -> torch.Tensor:
     )
 
 
-def HcRMSNorm():
-    pass
+class HcRMSNorm(nn.Module):
+    def __init__(self, dim:int, eps:float=1e-6):
+        self.eps = eps
+        # 初始化为全1
+        self.weight = nn.Parameter(torch.ones(dim))
+    
+    def _norm(self,x:torch.Tensor):
+        # rsqrt(x) = 1/sqrt(x)，比直接计算1/sqrt(x)数值更稳定
+        # x.pow(2): [a1,a2,a3] → [a1^2,a2^2,a3^2]
+        # keepdim之后，结果shape为[1]，否则为scalar，没有维度，便于维度广播
+        return x * torch.rsqrt(x.pow(2).mean(-1,keepdim=True)+self.eps)
+
+    def forward(self,x):
+        return self.weight * self._norm(x.float()).type_as(x)
 
 
 
